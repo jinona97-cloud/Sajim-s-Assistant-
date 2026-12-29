@@ -2,9 +2,11 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
 android {
     namespace = "com.sajim.assistant"
     compileSdk = 35
+
     defaultConfig {
         applicationId = "com.sajim.assistant"
         minSdk = 23
@@ -12,7 +14,18 @@ android {
         versionCode = 1
         versionName = "1.0"
     }
+
+    // Keep Java and Kotlin bytecode targets aligned for Android builds.
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
 }
+
+kotlin {
+    jvmToolchain(17)
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
