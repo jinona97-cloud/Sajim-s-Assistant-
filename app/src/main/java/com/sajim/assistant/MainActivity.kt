@@ -37,7 +37,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
         tts = TextToSpeech(this, this)
         buildScreen()
-        addMessage("Sajim's Assistant", "আসসালামু আলাইকুম! আমি প্রস্তুত। কমান্ড লিখুন বা ভয়েস ব্যবহার করুন। AI চালাতে ⚙ সেটিংসে Gemini API key দিন।")
+        addMessage("Sajim's Assistant", "আসসালামু আলাইকুম! আমি প্রস্তুত। কমান্ড লিখুন বা ভয়েস ব্যবহার করুন। AI চালাতে ⚙ সেটিংসে Gemini অথবা Groq API key দিন।")
     }
 
     private fun buildScreen() {
@@ -48,7 +48,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val heading = TextView(this).apply {
-            text = "SAJIM'S ASSISTANT\nHybrid AI • বাংলা সহকারী"
+            text = "SAJIM'S ASSISTANT\nGemini + Groq Hybrid AI • বাংলা সহকারী"
             textSize = 21f; setTextColor(Color.WHITE); setPadding(4, 8, 4, 14)
         }
         val settings = Button(this).apply { text = "⚙"; setOnClickListener { showAiSettings() } }
@@ -92,14 +92,14 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             speak(local)
             return
         }
-        val key = prefs.getString("gemini_key", null)
-        if (key.isNullOrBlank()) {
-            val reply = "এই প্রশ্নের AI উত্তর দিতে আগে ⚙ Settings থেকে Gemini API key যোগ করুন। সাধারণ অ্যাপ খোলার কমান্ড key ছাড়াই চলে।"
+        val configured = listOf("gemini", "groq").filter { prefs.getString(it + "_key", "").orEmpty().isNotBlank() }
+        if (configured.isEmpty()) {
+            val reply = "AI চালাতে ⚙ Settings-এ Gemini অথবা Groq-এর API key যোগ করুন। ফোনের local commands key ছাড়াই চলে।"
             addMessage("Sajim Assistant", reply); speak(reply)
         } else {
             waiting = true
-            addMessage("Sajim Assistant", "AI উত্তর তৈরি করছে...")
-            askGemini(q, key)
+            addMessage("Sajim Assistant", "Hybrid AI উত্তর তৈরি করছে...")
+            askHybrid(q)
         }
     }
 
@@ -117,53 +117,106 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun askGemini(question: String, key: String) {
+
+    private fun askHybrid(question: String) {
         thread {
-            var responseText = ""
-            try {
-                val encoded = URLEncoder.encode(key, "UTF-8")
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$encoded")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"; connectTimeout = 20000; readTimeout = 30000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                }
-                val body = JSONObject().put("contents", org.json.JSONArray().put(
-                    JSONObject().put("parts", org.json.JSONArray().put(JSONObject().put("text",
-                        "You are Sajim's helpful bilingual phone assistant. Reply naturally in the user's language, especially Bengali. Be accurate and concise. Never claim you performed phone actions unless the app did. User: $question")))))
-                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-                val raw = stream.bufferedReader().use { it.readText() }
-                if (conn.responseCode in 200..299) {
-                    responseText = JSONObject(raw).getJSONArray("candidates").getJSONObject(0)
-                        .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
-                } else {
-                    responseText = "AI সার্ভার থেকে উত্তর পাওয়া যায়নি (HTTP ${conn.responseCode})। API key ও ইন্টারনেট পরীক্ষা করুন।"
-                }
-                conn.disconnect()
-            } catch (e: Exception) {
-                responseText = "ইন্টারনেট বা AI সংযোগে সমস্যা হয়েছে। আবার চেষ্টা করুন।"
+            val preferred = prefs.getString("preferred_provider", "gemini") ?: "gemini"
+            val fallback = prefs.getBoolean("fallback_enabled", true)
+            val providers = (listOf(preferred) + listOf("gemini", "groq").filter { it != preferred })
+                .filter { prefs.getString(it + "_key", "").orEmpty().isNotBlank() }
+            var answer = ""
+            var used = ""
+            for (provider in if (fallback) providers else providers.take(1)) {
+                try {
+                    val key = prefs.getString(provider + "_key", "").orEmpty()
+                    answer = if (provider == "gemini") callGemini(question, key)
+                        else callGroq(question, key)
+                    used = provider
+                    if (answer.isNotBlank()) break
+                } catch (_: Exception) { answer = "" }
             }
+            if (answer.isBlank()) answer = "AI উত্তর পাওয়া যায়নি। API key, internet অথবা free usage limit পরীক্ষা করুন।"
             waiting = false
-            addMessage("Hybrid AI", responseText)
-            speak(responseText)
+            addMessage("Hybrid AI" + if (used.isNotBlank()) " • " + used.uppercase() else "", answer)
+            speak(answer)
         }
     }
 
+    private fun callGemini(question: String, key: String): String {
+        val encoded = URLEncoder.encode(key, "UTF-8")
+        val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + encoded).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"; connectTimeout = 20000; readTimeout = 30000
+            doOutput = true; setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        }
+        val prompt = "You are Sajim's helpful bilingual phone assistant. Reply in the user's language, especially Bengali. Be accurate and concise. Never claim you performed phone actions unless the app did. User: " + question
+        val body = JSONObject().put("contents", org.json.JSONArray().put(JSONObject().put("parts", org.json.JSONArray().put(JSONObject().put("text", prompt)))))
+        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        val raw = (if (code in 200..299) conn.inputStream else conn.errorStream).bufferedReader().use { it.readText() }
+        conn.disconnect()
+        if (code !in 200..299) throw Exception("Gemini HTTP " + code)
+        return JSONObject(raw).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
+    }
+
+    private fun callGroq(question: String, key: String): String {
+        val conn = (URL("https://api.groq.com/openai/v1/chat/completions").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"; connectTimeout = 20000; readTimeout = 30000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("Authorization", "Bearer " + key)
+        }
+        val prompt = "You are Sajim's helpful bilingual phone assistant. Reply in the user's language, especially Bengali. Be accurate and concise. Never claim you performed phone actions unless the app did. User: " + question
+        val body = JSONObject().put("model", "llama-3.3-70b-versatile").put("messages", org.json.JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
+        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        val raw = (if (code in 200..299) conn.inputStream else conn.errorStream).bufferedReader().use { it.readText() }
+        conn.disconnect()
+        if (code !in 200..299) throw Exception("Groq HTTP " + code)
+        return JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+    }
+
+
     private fun showAiSettings() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 8, 24, 4) }
-        val info = TextView(this).apply { text = "Gemini API key দিন। Key এই ফোনে encrypted storage-এ রাখার চেষ্টা করা হবে। API key গোপন রাখুন; এই সরাসরি মোবাইল সংযোগ ব্যক্তিগত পরীক্ষার জন্য, production নিরাপত্তার জন্য backend দরকার।" }
-        val field = EditText(this).apply {
-            hint = "Gemini API key"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs.getString("gemini_key", ""))
-        }
-        box.addView(info); box.addView(field)
-        android.app.AlertDialog.Builder(this).setTitle("Hybrid AI Settings").setView(box)
-            .setPositiveButton("Save") { _, _ ->
-                prefs.edit().putString("gemini_key", field.text.toString().trim()).apply()
-                Toast.makeText(this, "AI key settings saved", Toast.LENGTH_SHORT).show()
+        box.addView(TextView(this).apply {
+            text = "ফ্রি ব্যবহারের সুযোগ থাকা AI: Google Gemini ও Groq। একটি বা দুটিই যোগ করতে পারেন। Free quota provider-এর নিয়মে বদলাতে পারে। API key ব্যক্তিগত রাখুন।"
+            setTextColor(Color.WHITE)
+        })
+        val fields = linkedMapOf<String, EditText>()
+        listOf("gemini" to "Gemini API key", "groq" to "Groq API key").forEach { pair ->
+            box.addView(TextView(this).apply { text = pair.second; setTextColor(Color.WHITE); setPadding(0, 12, 0, 2) })
+            val field = EditText(this).apply {
+                hint = pair.second
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setText(prefs.getString(pair.first + "_key", ""))
             }
-            .setNeutralButton("Remove key") { _, _ -> prefs.edit().remove("gemini_key").apply() }
+            fields[pair.first] = field
+            box.addView(field)
+        }
+        val spinner = Spinner(this)
+        spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Gemini", "Groq"))
+        spinner.setSelection(if (prefs.getString("preferred_provider", "gemini") == "groq") 1 else 0)
+        box.addView(TextView(this).apply { text = "প্রথমে কোন AI চেষ্টা করবে?"; setTextColor(Color.WHITE) })
+        box.addView(spinner)
+        val fallback = CheckBox(this).apply {
+            text = "একটি AI ব্যর্থ হলে অন্যটি চেষ্টা করবে"
+            isChecked = prefs.getBoolean("fallback_enabled", true)
+            setTextColor(Color.WHITE)
+        }
+        box.addView(fallback)
+        android.app.AlertDialog.Builder(this).setTitle("Hybrid AI Settings")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Save") { _, _ ->
+                val edit = prefs.edit()
+                fields.forEach { (id, field) -> edit.putString(id + "_key", field.text.toString().trim()) }
+                edit.putString("preferred_provider", if (spinner.selectedItemPosition == 1) "groq" else "gemini")
+                edit.putBoolean("fallback_enabled", fallback.isChecked)
+                edit.apply()
+                Toast.makeText(this, "Hybrid AI settings saved", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Remove keys") { _, _ ->
+                prefs.edit().remove("gemini_key").remove("groq_key").apply()
+            }
             .setNegativeButton("Cancel", null).show()
     }
 
